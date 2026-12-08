@@ -28,7 +28,7 @@ from xml.etree import ElementTree as ET
 from config import (FUND_INDEX_HEADERS, FUND_INDEX_MIN_INTERVAL, FUND_INDEX_RETRIES,
                     HTTP_HEADERS, QUOTE_HEADERS, RETRIES, SSE_HEADERS,
                     SSE_PROBE_BACK_DAYS, SZSE_HISTORY_DAYS, SZSE_LIST_HEADERS,
-                    SZSE_SCALE_HEADERS, TIMEOUT)
+                    SZSE_SCALE_HEADERS, TIMEOUT, USE_HUMAN_BROWSER)
 
 _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _GMBD_ROW = re.compile(
@@ -41,11 +41,37 @@ _GMBD_ROW = re.compile(
 )
 
 
+_browser_warned = set()
+
+
+def _human_browser_request(url, headers, method="GET", body=None, timeout=None):
+    """优先用可见 Chrome 按真人节奏取数；失败返回 None 由调用方回退 urllib。"""
+    if not USE_HUMAN_BROWSER:
+        return None
+    try:
+        import human_browser
+        result = human_browser.request(
+            url, method=method, headers=headers or {}, body=body,
+            timeout=timeout or TIMEOUT, referer=(headers or {}).get("Referer"),
+        )
+        return result["body"]
+    except Exception as e:  # noqa: BLE001
+        host = urllib.parse.urlparse(url).netloc
+        if host not in _browser_warned:
+            _browser_warned.add(host)
+            print(f"  ! 浏览器真人抓取不可用({host}): {str(e)[:100]} -> 回退 urllib")
+        return None
+
+
 def http_get(url, headers=None):
+    headers = headers or HTTP_HEADERS
+    raw = _human_browser_request(url, headers)
+    if raw is not None:
+        return raw.decode("utf-8", "ignore")
     last_err = None
     for i in range(RETRIES + 1):
         try:
-            req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
+            req = urllib.request.Request(url, headers=headers)
             return urllib.request.urlopen(req, timeout=TIMEOUT).read().decode("utf-8", "ignore")
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -56,10 +82,14 @@ def http_get(url, headers=None):
 
 def http_get_bytes(url, headers=None, timeout=None):
     """下载二进制内容（交易所 xlsx 报表）。"""
+    headers = headers or HTTP_HEADERS
+    raw = _human_browser_request(url, headers, timeout=timeout)
+    if raw is not None:
+        return raw
     last_err = None
     for i in range(RETRIES + 1):
         try:
-            req = urllib.request.Request(url, headers=headers or HTTP_HEADERS)
+            req = urllib.request.Request(url, headers=headers)
             return urllib.request.urlopen(req, timeout=timeout or TIMEOUT).read()
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -70,12 +100,16 @@ def http_get_bytes(url, headers=None, timeout=None):
 
 def http_post_bytes(url, payload, headers=None, timeout=None):
     """以 JSON body 发起 POST 并返回二进制内容（中证指数官网导出接口）。"""
-    last_err = None
+    headers = headers or HTTP_HEADERS
     body = json.dumps(payload).encode("utf-8")
+    raw = _human_browser_request(url, headers, method="POST", body=body.decode("utf-8"),
+                                 timeout=timeout)
+    if raw is not None:
+        return raw
+    last_err = None
     for i in range(RETRIES + 1):
         try:
-            req = urllib.request.Request(url, data=body, headers=headers or HTTP_HEADERS,
-                                         method="POST")
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             return urllib.request.urlopen(req, timeout=timeout or TIMEOUT).read()
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -203,6 +237,7 @@ def fetch_gmbd_shares(code):
 # ---------------------------------------------------------------- 跟踪指数代码（权威）
 _fund_index_lock = __import__("threading").Lock()
 _fund_index_last = [0.0]
+_fund_index_blocked = False   # IP 级阻断后熔断：本进程不再重复请求
 
 
 def fetch_fund_index(code):
@@ -215,6 +250,9 @@ def fetch_fund_index(code):
     注意：该接口限流较严（ErrCode=61136403「网络繁忙」），因此内置
     全局限速（FUND_INDEX_MIN_INTERVAL）+ 指数退避重试。
     """
+    global _fund_index_blocked
+    if _fund_index_blocked:
+        raise RuntimeError("基金详情接口已被判定为 IP 级阻断，本进程跳过后续调用")
     url = ("https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
            f"?FCODE={code}&deviceid=1&plat=Iphone&product=EFund&version=1")
     last_err = None
@@ -225,8 +263,8 @@ def fetch_fund_index(code):
                 time.sleep(gap)
             _fund_index_last[0] = time.time()
         try:                                        # 单次请求（内部不自带重试，避免请求放大）
-            req = urllib.request.Request(url, headers=FUND_INDEX_HEADERS)
-            data = json.loads(urllib.request.urlopen(req, timeout=TIMEOUT).read().decode("utf-8", "ignore"))
+            # 走统一入口：优先可见 Chrome 真人节奏请求，失败回退 urllib
+            data = json.loads(http_get(url, headers=FUND_INDEX_HEADERS))
         except Exception as e:  # noqa: BLE001
             last_err = e
             time.sleep(1.5 * (attempt + 1))
@@ -234,6 +272,9 @@ def fetch_fund_index(code):
         err_code = data.get("ErrCode")
         if data.get("Success") is False and err_code not in (0, None):
             last_err = RuntimeError(f"ErrCode={err_code} {data.get('ErrMsg') or ''}")
+            if str(err_code) == "61136403":            # IP 级阻断，重试无意义
+                _fund_index_blocked = True
+                break
             time.sleep(2.0 * (attempt + 1))           # 限流退避
             continue
         info = data.get("Datas") or {}

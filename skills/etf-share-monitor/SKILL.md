@@ -11,7 +11,7 @@ agent_created: true
 按**跟踪指数代码**维度汇总，输出可排序 HTML 报告（1日/1周/1月/3月/6月变化）。
 
 ## 现成工程
-`<workspace>/etf_share_monitor/`：`config.py` `storage.py` `datasource.py` `index_dict.py` `updater.py` `report.py` `main.py` `requirements.txt` `data/index_alias.json`
+`<workspace>/etf_share_monitor/`：`config.py` `storage.py` `datasource.py` `human_browser.py` `index_dict.py` `updater.py` `report.py` `main.py` `requirements.txt` `data/index_alias.json`
 **依赖为 0**：纯标准库实现（`urllib` 请求 / `zipfile`+`ElementTree` 解析 xlsx / `sqlite3` 存储 / `concurrent.futures` 并发），`requirements.txt` 只有注释。新增功能时不要引入第三方包，否则会破坏这一约束。Python >= 3.8。
 本 skill 的副本随工程一起维护在仓库 `skills/etf-share-monitor/SKILL.md`：
 https://github.com/yucl80/etf_share_monitor （改动后记得同步两边）
@@ -21,7 +21,7 @@ https://github.com/yucl80/etf_share_monitor （改动后记得同步两边）
 - `python main.py report`：仅用本地数据重建报告（不打开）
 - `python main.py open`：仅打开已有报告
 - `python main.py index`：仅修复跟踪指数映射（补缺失 + 纠错）
-- 选项：`-f/--force`（忽略「今日已抓取」强制重抓）、`--no-open`（不自动打开，适合定时任务）
+- 选项：`-f/--force`（忽略「今日已抓取」强制重抓）、`--no-open`（不自动打开，适合定时任务）、`--no-browser`（禁用浏览器真人抓取，回退 urllib）、`--browser-status`（查看 CDP 会话/统计）
 
 **不重复抓取机制（`storage.run_state` 表）**：
 - `updater.run_update()` 每次结束把 `last_fetch_date` / `last_fetch_time` / `last_fetch_ok`（沪深核心数据都非空才为 1）/ `latest_snapshot` 写入 `run_state` 并返回摘要。
@@ -31,6 +31,17 @@ https://github.com/yucl80/etf_share_monitor （改动后记得同步两边）
 - 幂等/容错要点：核心抓取失败（`ok=0`）不记为「今日已抓取」，下次自动重试；`run_update()` 返回 `{"ok", "szse_rows", "sse_rows", "latest_snapshot", "errors"}`。
 
 首跑约 2~10 分钟，真正触发抓取的增量运行 1~3 分钟（深市区间请求 + 沪市近两周逐日）；命中跳过逻辑时只需数秒。
+
+## 真人节奏浏览器抓取（反阻断，默认开启）
+- **问题**：此前全部用 `urllib` 直连，没有模拟人类浏览，服务方会阻断（东财 `FundMNBasicInformation` 返回 `ErrCode=61136403 网络繁忙`）。
+- **实现**：`human_browser.py` 用纯标准库 WebSocket 客户端接入本机**可见 Chrome**（CDP `127.0.0.1:9222`，复用同一用户目录，绝不 headless）。首次访问站点先打开落地页 → 停留/鼠标移动/滚动 → 再在页面上下文取数；同域名随机间隔 0.30~0.90s；阻断响应（`403/429/61136403/网络繁忙/System Error`）按真人节奏退避重试。
+- **导航模式**：`query.sse.com.cn`、`fundmobapi.eastmoney.com`、`qt.gtimg.cn`、`searchadapter.eastmoney.com` 禁止跨域 fetch，改为从官网落地页用真实 referer **导航**到接口 URL，再读 `document.body.innerText`。
+- **回退**：CDP 不可用/浏览器请求失败时自动回退原 `urllib` 路径，不会中断抓数；`--no-browser` 或 `ETF_NO_BROWSER=1` 可强制关闭。
+- **并发**：F10 抓取是 6 线程，CDP 单连接通过 `BrowserSession.lock` 串行化，避免消息串包。
+- **排查**：`python main.py --browser-status` 输出 CDP 就绪状态与 `human_browser.STATS`。
+- **profile 路径**：目录联接在 `C:/Users/14728/WorkBuddy/开发/simuwang-fetcher/.session/chrome-junction`（不是 skill 目录），CDP 离线时用它拉起 Chrome；默认 profile 在 Chrome 136+ 会被拒绝调试端口。
+- **主动 ETF**：名称含「主动」的基金无跟踪指数，直接分配合成维度 `ACTIVE / 主动ETF（无跟踪指数）`（来源 `active`），不调基金详情接口，也不会误入「未识别跟踪指数」。
+- **基金详情接口熔断**：`ErrCode=61136403` 是 IP 级阻断，真人浏览器也无法解封；首次命中后本进程熔断后续调用，只保留一条提示，避免刷屏。
 
 ## 数据源（关键：份额历史必须用交易所官方接口）
 

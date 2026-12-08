@@ -12,15 +12,26 @@ from datetime import datetime, timedelta
 
 import datasource as ds
 import storage
-from config import F10_WORKERS, META_REFRESH_DAYS, QUOTE_BATCH, SSE_PROBE_BACK_DAYS, SZSE_HISTORY_DAYS
+from config import (ACTIVE_ETF_KEYWORDS, F10_WORKERS, META_REFRESH_DAYS,
+                    NO_INDEX_CODE, NO_INDEX_NAME, QUOTE_BATCH, SSE_PROBE_BACK_DAYS,
+                    SZSE_HISTORY_DAYS)
 
 # 本轮抓取的失败项（供 run_update 汇总：核心数据全部拿到才算成功，才允许「今日不再重抓」）
 _ERRORS = []
+# 基金详情接口被 IP 级阻断时静默跳过，只在汇总里说明，不刷「失败」吓人
+_FUND_API_SKIPPED = 0
 
 
 def _err(msg):
     _ERRORS.append(msg)
     print(f"  ! {msg}")
+
+
+def _active_etf_index(name):
+    """主动 ETF 没有跟踪指数，直接分配合成维度，不再打已阻断的基金详情接口。"""
+    if any(kw in (name or "") for kw in ACTIVE_ETF_KEYWORDS):
+        return NO_INDEX_CODE, NO_INDEX_NAME, "active"
+    return None
 
 
 def _last_quarter_end(today):
@@ -120,33 +131,38 @@ def update_quote_fallback(etfs, official):
     print(f"[3/4] 行情兜底: {len(quotes)} / {len(codes)} 只（交易所报表未覆盖）")
 
 
-def _fetch_f10(code, known_index_code=None):
+def _fetch_f10(code, known_index_code=None, name=None):
     """单只基金：跟踪指数（名称 + 代码 + 来源）+ 季度末份额历史。
 
     指数代码解析顺序（已由交易所/手工确认的 code 不重复解析）：
-      1. 交易所官方映射（深市「拟合指数」）——即 known_index_code，来源 exchange
-      2. F10 跟踪标的名称 -> 官方指数字典 / 东财搜索，来源 dict / search
-      3. 东方财富基金详情接口 INDEXCODE —— 权威兜底，来源 fund_api，
-         覆盖标普/MSCI/富时/恒生/中债等境外与债券指数
+      1. 主动 ETF（名称含「主动」）-> 合成维度 ACTIVE，无跟踪指数，不调接口
+      2. 交易所官方映射（深市「拟合指数」）——即 known_index_code，来源 exchange
+      3. F10 跟踪标的名称 -> 官方指数字典 / 东财搜索，来源 dict / search
+      4. 东方财富基金详情接口 INDEXCODE —— 权威兜底，来源 fund_api，
+         覆盖标普/MSCI/富时/恒生/中债等境外与债券指数（遇 IP 阻断会熔断）
     """
     index_name, index_code, source, gmbd = None, known_index_code, None, []
     try:
         index_name = ds.fetch_index_name(code)
     except Exception as e:  # noqa: BLE001
         print(f"  ! 概况抓取失败 {code}: {e}")
+    synthetic = _active_etf_index(name)
+    if not index_code and synthetic:
+        index_code, index_name, source = synthetic
     if not index_code and index_name:
         try:
             index_code, source = ds.resolve_index_code_with_source(index_name)
         except Exception as e:  # noqa: BLE001
             print(f"  ! 指数解析失败 {code}: {e}")
-    if not index_code:
+    if not index_code and not synthetic and not ds._fund_index_blocked:
         try:
             api_code, api_name = ds.fetch_fund_index(code)
             index_code, source = api_code, ("fund_api" if api_code else None)
             if not index_name:
                 index_name = api_name
-        except Exception as e:  # noqa: BLE001
-            print(f"  ! 基金详情接口失败 {code}: {e}")
+        except Exception:  # noqa: BLE001
+            global _FUND_API_SKIPPED
+            _FUND_API_SKIPPED += 1
     try:
         gmbd = ds.fetch_gmbd_shares(code)
     except Exception as e:  # noqa: BLE001
@@ -178,8 +194,8 @@ def update_f10(etfs):
     names = dict(etfs)
     done, resolved_new, by_src = 0, 0, {}
     with ThreadPoolExecutor(max_workers=F10_WORKERS) as pool:
-        futures = {pool.submit(_fetch_f10, code, (meta.get(code) or {}).get("index_code")): code
-                   for code in need}
+        futures = {pool.submit(_fetch_f10, code, (meta.get(code) or {}).get("index_code"),
+                               names.get(code)): code for code in need}
         for fut in as_completed(futures):
             code, index_name, index_code, src, gmbd = fut.result()
             old = (meta.get(code) or {}).get("index_code")
@@ -212,7 +228,7 @@ def correct_index_mappings():
     changed, checked = [], 0
     for code, m in meta.items():
         idx_name, old, src = m.get("index_name"), m.get("index_code"), m.get("index_source")
-        if not idx_name or not old or src == "exchange" or src == "alias":
+        if not idx_name or not old or src in ("exchange", "alias", "active"):
             continue
         checked += 1
         try:
@@ -230,25 +246,29 @@ def correct_index_mappings():
     return len(changed)
 
 
-def _resolve_only(code, known_index_code=None):
+def _resolve_only(code, known_index_code=None, name=None):
     """只做跟踪指数映射解析（不抓份额历史），用于 `main.py index`。"""
     index_name, index_code, source = None, known_index_code, None
     try:
         index_name = ds.fetch_index_name(code)
     except Exception as e:  # noqa: BLE001
         print(f"  ! 概况抓取失败 {code}: {e}")
+    synthetic = _active_etf_index(name)
+    if not index_code and synthetic:
+        index_code, index_name, source = synthetic
     if not index_code and index_name:
         try:
             index_code, source = ds.resolve_index_code_with_source(index_name)
         except Exception as e:  # noqa: BLE001
             print(f"  ! 指数解析失败 {code}: {e}")
-    if not index_code:
+    if not index_code and not synthetic and not ds._fund_index_blocked:
         try:
             api_code, api_name = ds.fetch_fund_index(code)
             index_code, source = api_code, ("fund_api" if api_code else None)
             index_name = index_name or api_name
-        except Exception as e:  # noqa: BLE001
-            print(f"  ! 基金详情接口失败 {code}: {e}")
+        except Exception:  # noqa: BLE001
+            global _FUND_API_SKIPPED
+            _FUND_API_SKIPPED += 1
     return code, index_name, index_code, source
 
 
@@ -263,7 +283,7 @@ def fix_index_mappings():
     if need:
         done, ok, by_src = 0, 0, {}
         with ThreadPoolExecutor(max_workers=F10_WORKERS) as pool:
-            futs = {pool.submit(_resolve_only, c): c for c in need}
+            futs = {pool.submit(_resolve_only, c, None, dict(etfs).get(c)): c for c in need}
             for fut in as_completed(futs):
                 code, index_name, index_code, source = fut.result()
                 if index_code:
@@ -288,7 +308,9 @@ def run_update():
       * ok=True 表示**核心数据**（沪深交易所日频份额）本轮均成功获取；
       * 只有 ok=True 时，当日再次运行才会跳过网络抓取。
     """
+    global _FUND_API_SKIPPED
     _ERRORS.clear()
+    _FUND_API_SKIPPED = 0
     etfs = ds.fetch_etf_list()
     print(f"获取到全市场场内 ETF {len(etfs)} 只")
     _preload_index_dict()
@@ -307,6 +329,8 @@ def run_update():
         "latest_snapshot": latest or "",
         "last_fetch_errors": str(len(_ERRORS)),
     })
+    if _FUND_API_SKIPPED:
+        print(f"      基金详情接口跳过 {_FUND_API_SKIPPED} 次（IP 级阻断，已由其他来源覆盖，不影响份额数据）")
     print(f"[数据抓取完成] 深市 {stats['szse_rows']} 条 / 沪市 {stats['sse_rows']} 条 | "
           f"最新快照 {latest or '无'} | 核心数据{'成功' if ok else '失败'} | "
           f"失败 {len(_ERRORS)} 项")

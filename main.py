@@ -14,6 +14,8 @@
 选项:
     -f, --force    忽略「今日已成功抓取」标记，强制重新抓取数据
     --no-open      完成后不自动打开报告
+    --no-browser   禁用浏览器真人抓取，强制回退 urllib（排查用）
+    --browser-status  仅查看 Chrome/CDP 会话与真人抓取统计
 
 「今日不再重复抓取」的判定（满足其一即跳过网络抓取）：
     1. 今日已成功抓取，且本地快照已包含今日数据；
@@ -26,6 +28,7 @@ import os
 import sys
 from datetime import datetime
 
+import config
 import storage
 from config import DATA_READY_HOUR, REPORT_PATH
 
@@ -33,8 +36,16 @@ from config import DATA_READY_HOUR, REPORT_PATH
 def _parse_args(argv):
     force = any(a in ("-f", "--force") for a in argv)
     no_open = "--no-open" in argv
+    no_browser = "--no-browser" in argv
+    if no_browser:
+        os.environ["ETF_NO_BROWSER"] = "1"
+        config.USE_HUMAN_BROWSER = False      # config 在 datasource 导入前已被 main 加载
+        ds = sys.modules.get("datasource")   # 若此前已导入，同步改掉其值
+        if ds is not None:
+            ds.USE_HUMAN_BROWSER = False
+    browser_status = "--browser-status" in argv
     args = [a for a in argv if not a.startswith("-")]
-    return (args[0] if args else "all"), force, no_open
+    return (args[0] if args else "all"), force, no_open, browser_status
 
 
 def _skip_fetch_reason():
@@ -73,8 +84,16 @@ def _open_report(path):
 
 
 def main():
-    cmd, force, no_open = _parse_args(sys.argv[1:])
+    cmd, force, no_open, browser_status = _parse_args(sys.argv[1:])
     storage.init_db()
+
+    if browser_status:
+        import human_browser
+        from config import HUMAN_BROWSER_CDP, USE_HUMAN_BROWSER
+        print(f"真人浏览器抓取: {'开启' if USE_HUMAN_BROWSER else '关闭'}")
+        print(f"CDP 就绪: {human_browser.cdp_ready()} ({HUMAN_BROWSER_CDP})")
+        print("统计: " + str(human_browser.summary()))
+        return
 
     if cmd == "index":
         import updater
